@@ -507,6 +507,9 @@ impl CodestreamParser {
                         self.frame_info
                             .fill_sections(input, &mut self.local_buffer)?;
 
+                        let batch = decode_options.parallel_group_batching
+                            && process_mode == ProcessMode::Process
+                            && output_buffers.is_some();
                         match self.frame_info.process_sections(
                             (process_mode == ProcessMode::Process)
                                 .then_some(output_buffers.as_deref_mut())
@@ -514,6 +517,7 @@ impl CodestreamParser {
                             self.output_color_profile.as_ref().unwrap(),
                             self.pixel_format.as_ref().unwrap(),
                             parallel_runner,
+                            batch,
                         ) {
                             Ok(None) => Ok(()),
                             Ok(Some(missing)) => Err(Error::OutOfBounds(missing)),
@@ -629,7 +633,7 @@ impl CodestreamParser {
         else {
             return JxlBytesNeeded::Unknown;
         };
-        if matches!(process_mode, ProcessMode::Skip(_)) {
+        if matches!(process_mode, ProcessMode::Skip(_)) || self.frame_info.has_deferred_groups() {
             return JxlBytesNeeded::Unknown;
         }
         let Some(frame) = self.frame_info.frame() else {

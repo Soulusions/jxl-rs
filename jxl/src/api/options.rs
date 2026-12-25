@@ -55,6 +55,10 @@ pub struct JxlDecoderOptions {
     /// This affects multiple decoder decisions including spline rendering precision
     /// and potentially intermediate buffer storage (e.g., using f32 vs f16).
     pub high_precision: bool,
+    /// Batch ready high-frequency groups for parallel decoding of chunked input.
+    /// This can trade early output for throughput. Disabled by default. A call to
+    /// `flush_pixels` or the end of the frame always drains pending groups.
+    pub parallel_group_batching: bool,
     /// Controls how alpha premultiplication is handled for output color channels.
     /// Default: [`AlphaMode::AsIs`].
     pub alpha_mode: AlphaMode,
@@ -123,6 +127,7 @@ impl Default for JxlDecoderOptions {
             desired_intensity_target: None,
             sample_limit: None,
             high_precision: false,
+            parallel_group_batching: false,
             alpha_mode: AlphaMode::AsIs,
             scan_frames_only: false,
             request_aux_boxes: Vec::new(),

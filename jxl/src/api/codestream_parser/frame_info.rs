@@ -74,6 +74,8 @@ pub struct FrameInfo {
     hf_sections: Vec<Vec<Option<SectionBuffer>>>,
     // group indices that *might* have new renderable data.
     candidate_hf_sections: HashSet<usize>,
+    candidate_bytes: usize,
+    deferred: bool,
     // The frame counters before the next frame (visible frames, and non-visible frames since the
     // last visible one), which seed its noise. They are counted here rather than in the decoder
     // state so that frames skipped by a seek count too.
@@ -99,6 +101,8 @@ impl FrameInfo {
             hf_global_section: None,
             hf_sections: vec![],
             candidate_hf_sections: HashSet::new(),
+            candidate_bytes: 0,
+            deferred: false,
             pixels_dirty: false,
             buffer_recycler: Arc::new(BufferRecycler::new()),
             frame_counters: (0, 0),
@@ -133,6 +137,8 @@ impl FrameInfo {
         self.lf_sections.clear();
         self.hf_global_section = None;
         self.hf_sections.clear();
+        self.candidate_bytes = 0;
+        self.deferred = false;
         self.candidate_hf_sections.clear();
     }
 
@@ -261,6 +267,8 @@ impl FrameInfo {
         self.hf_global_section = None;
         self.candidate_hf_sections.clear();
         self.hf_sections.clear();
+        self.candidate_bytes = 0;
+        self.deferred = false;
 
         self.frame_counters = if self.frame_header.as_ref().unwrap().is_visible() {
             (self.frame_counters.0 + 1, 0)
@@ -398,6 +406,7 @@ impl FrameInfo {
                     self.lf_sections.push(s);
                 }
                 Section::Hf { group, pass } => {
+                    self.candidate_bytes = self.candidate_bytes.saturating_add(s.len);
                     self.hf_sections[group][pass] = Some(s);
                     self.candidate_hf_sections.insert(group);
                 }
@@ -431,7 +440,8 @@ impl FrameInfo {
         input: &mut CodestreamInput,
         buf: &mut SmallBuffer,
     ) -> Result<()> {
-        // TODO(veluca): consider re-using `section_buffers` between different iterations.
+        // Most incremental reads touch only a few sections. Keep their I/O
+        // descriptors inline, without retaining borrows across dequeues.
         let mut total = 0;
         loop {
             let available_codestream = input.available_bytes();
@@ -461,7 +471,7 @@ impl FrameInfo {
                 }
             }
             // Prepare buffers to read into.
-            let mut section_buffers = vec![];
+            let mut section_buffers = crate::util::SmallVec::<_, 8>::new();
             let mut ready = self.ready_section_data;
             for buf in self.sections.iter_mut() {
                 if buf.data.is_empty() && buf.len != 0 {
@@ -479,6 +489,7 @@ impl FrameInfo {
                 ready = ready.saturating_sub(len);
             }
             let num = input.read(&mut section_buffers[..])?;
+            drop(section_buffers);
             if num == 0 {
                 break;
             }
@@ -530,6 +541,10 @@ impl FrameInfo {
         )
     }
 
+    pub(super) fn has_deferred_groups(&self) -> bool {
+        self.deferred
+    }
+
     // Returns:
     // Ok(None) if the frame is complete
     // Ok(Some(len)) if we need `len` bytes to make progress
@@ -541,6 +556,7 @@ impl FrameInfo {
         output_profile: &JxlColorProfile,
         pixel_format: &JxlPixelFormat,
         parallel_runner: &mut dyn JxlParallelRunner,
+        batch: bool,
     ) -> Result<Option<usize>> {
         let data_for_next_section = self
             .sections
@@ -628,6 +644,40 @@ impl FrameInfo {
             return Ok(data_for_next_section);
         }
 
+        // A network read often completes only one group. Amortize runner
+        // dispatch and pipeline setup across two waves of work. Bound the
+        // delay by both group count and compressed bytes, even on large pools.
+        let workers = if batch {
+            parallel_runner.num_threads()
+        } else {
+            1
+        };
+        self.deferred = workers > 1
+            && data_for_next_section.is_some()
+            && !self.candidate_hf_sections.is_empty()
+            && self.candidate_hf_sections.len() < workers.min(16) * 2
+            && self.candidate_bytes < 1024 * 1024;
+        if !self.deferred {
+            self.render_ready_groups(
+                output_buffers,
+                output_profile,
+                pixel_format,
+                parallel_runner,
+            )?;
+        }
+        Ok(data_for_next_section)
+    }
+
+    fn render_ready_groups(
+        &mut self,
+        mut output_buffers: Option<&mut [JxlOutputBuffer<'_>]>,
+        output_profile: &JxlColorProfile,
+        pixel_format: &JxlPixelFormat,
+        parallel_runner: &mut dyn JxlParallelRunner,
+    ) -> Result<()> {
+        self.deferred = false;
+        self.candidate_bytes = 0;
+        let frame = self.frame.as_mut().unwrap();
         let mut group_readers = vec![];
         let mut processed_groups = vec![];
 
@@ -681,7 +731,7 @@ impl FrameInfo {
             }
         }
 
-        Ok(data_for_next_section)
+        Ok(())
     }
 
     pub fn do_flush(
@@ -691,10 +741,25 @@ impl FrameInfo {
         pixel_format: &JxlPixelFormat,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<()> {
-        let Some(frame) = self.frame.as_mut() else {
+        if self.frame.is_none() {
             return Ok(());
-        };
+        }
         validate_output_buffers(output_buffers, Some(pixel_format))?;
+        if self.deferred {
+            // These are complete sections. A short read here is malformed
+            // input, not a partial preview that flush_pixels may ignore.
+            self.render_ready_groups(
+                Some(output_buffers),
+                output_profile,
+                pixel_format,
+                parallel_runner,
+            )
+            .map_err(|err| match err {
+                Error::OutOfBounds(_) => Error::SectionTooShort,
+                other => other,
+            })?;
+        }
+        let frame = self.frame.as_mut().unwrap();
         let frame_header = frame.header();
 
         let has_partial_lf = self
