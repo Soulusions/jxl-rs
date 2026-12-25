@@ -67,6 +67,36 @@ impl SaveStage {
         let relative_y = group_y - save_start.1;
         let save_size = (save_end.0 - save_start.0, save_end.1 - save_start.1);
 
+        let bpp = self.bytes_per_pixel();
+        buf.begin_span(save_size.0 * bpp)?;
+        self.save_row(
+            data,
+            scratch,
+            buf,
+            frame_y,
+            group_origin,
+            save_start,
+            save_end,
+            relative_y,
+            save_size,
+        )?;
+        buf.finish_span(self.orientation, save_size, relative_y, bpp);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_row(
+        &self,
+        data: &[&RowBuffer],
+        scratch: &mut [RowBuffer; 4],
+        buf: &mut OutputChannelRef,
+        frame_y: usize,
+        group_origin: (usize, usize),
+        save_start: (usize, usize),
+        save_end: (usize, usize),
+        relative_y: usize,
+        save_size: (usize, usize),
+    ) -> Result<()> {
         let output_y = match self.orientation {
             Orientation::Identity => Some(relative_y),
             Orientation::FlipVertical => Some(save_size.1 - 1 - relative_y),
@@ -209,7 +239,7 @@ impl SaveStage {
                 src_rows[c] = &d.get_row::<f32>(frame_y)[off..off + conv_len];
             }
             if let Some(output_y) = output_y {
-                buf.write_transformed(output_y, 0, bytes_per_pixel, &src_rows[..nc]);
+                buf.write_transformed(output_y, 0, bytes_per_pixel, &src_rows[..nc], false);
             } else {
                 let (x0, y0) = self.orientation.display_pixel((0, relative_y), save_size);
                 let (dx, dy) = self.orientation.display_row_step();
@@ -218,7 +248,7 @@ impl SaveStage {
                     let y = (y0 as isize + dy * i as isize) as usize;
                     let px: [&[f32]; 4] =
                         std::array::from_fn(|c| src_rows[c].get(i..i + 1).unwrap_or(&[]));
-                    buf.write_transformed(y, x, bytes_per_pixel, &px[..nc]);
+                    buf.write_transformed(y, x, bytes_per_pixel, &px[..nc], dy != 0);
                 }
             }
             return Ok(());
@@ -277,10 +307,9 @@ impl SaveStage {
                                 }
                             }
                         } else {
-                            let byte_x = (x0 as usize) * PIXEL_BYTES;
                             for i in 0..conv_len {
                                 let y = (y0 + dy * i as isize) as usize;
-                                let dst = &mut buf.row_mut(y)[byte_x..byte_x + PIXEL_BYTES];
+                                let dst = buf.span_mut(y, x0 as usize, 1, PIXEL_BYTES, true);
                                 for (c, chunk) in
                                     dst.as_chunks_mut::<$bps>().0.iter_mut().enumerate()
                                 {

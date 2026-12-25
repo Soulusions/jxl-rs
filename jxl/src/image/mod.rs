@@ -19,7 +19,7 @@ mod typed;
 pub(crate) use data_type::SignedSample;
 pub use data_type::{DataTypeTag, ImageDataType};
 pub(crate) use downsample::{align_origin, box_average};
-pub use output_buffer::{JxlOutputBuffer, JxlOutputTransform};
+pub use output_buffer::{JxlOutputBuffer, JxlOutputTransform, JxlPixelSink, JxlRegionCallback};
 pub use raw::{OwnedRawImage, RawImageRect, RawImageRectMut};
 pub use rect::Rect;
 pub(crate) use recycler::BufferRecycler;

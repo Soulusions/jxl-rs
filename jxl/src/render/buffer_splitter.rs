@@ -74,6 +74,7 @@ impl<'a> OutputChannelSplitter<'a> {
             s: self,
             r: rect,
             buf: Some(buf),
+            scratch: Vec::new(),
         }
     }
 }
@@ -81,13 +82,77 @@ impl<'a> OutputChannelSplitter<'a> {
 pub struct OutputChannelRef<'a, 'b> {
     s: &'b OutputChannelSplitter<'a>,
     buf: Option<JxlOutputBuffer<'b>>,
+    // One packed input row for streaming, reused across the entire rectangle.
+    scratch: Vec<u8>,
     // Safety invariant: `r` is the rect that was used to obtain `buf` from `s`.
     r: Rect,
 }
 
 impl<'a, 'b> OutputChannelRef<'a, 'b> {
     pub(crate) fn row_mut(&mut self, row: usize) -> &mut [u8] {
-        self.buf.as_mut().unwrap().row_mut(row)
+        if self.scratch.is_empty() {
+            self.buf.as_mut().unwrap().row_mut(row)
+        } else {
+            &mut self.scratch
+        }
+    }
+
+    pub(crate) fn begin_span(&mut self, len: usize) -> crate::error::Result<()> {
+        if self.sink().is_some() && self.scratch.is_empty() {
+            self.scratch.try_reserve_exact(len)?;
+            self.scratch.resize(len, 0);
+        }
+        Ok(())
+    }
+
+    // Transposition maps an input row to a column. Pack that column in
+    // display order so it only takes one input row of scratch space.
+    pub(crate) fn span_mut(
+        &mut self,
+        row: usize,
+        col: usize,
+        count: usize,
+        bpp: usize,
+        transposed: bool,
+    ) -> &mut [u8] {
+        let start = if transposed && !self.scratch.is_empty() {
+            row
+        } else {
+            col
+        };
+        &mut self.row_mut(row)[start * bpp..(start + count) * bpp]
+    }
+
+    pub(crate) fn finish_span(
+        &self,
+        orientation: Orientation,
+        size: (usize, usize),
+        y: usize,
+        bpp: usize,
+    ) {
+        if self.sink().is_none() && self.region_callback().is_none() {
+            return;
+        }
+        let x0 = self.r.origin.0 / bpp;
+        let y0 = self.r.origin.1;
+        if let Some(sink) = self.sink() {
+            let (dx, dy) = orientation.display_pixel((0, y), size);
+            if orientation.display_row_step().1 == 0 {
+                sink(x0, y0 + dy, &self.scratch);
+            } else {
+                for (i, pixel) in self.scratch.chunks_exact(bpp).enumerate() {
+                    sink(x0 + dx, y0 + i, pixel);
+                }
+            }
+        }
+        if y + 1 == size.1
+            && let Some(callback) = self.region_callback()
+        {
+            callback(Rect {
+                origin: (x0, y0),
+                size: orientation.map_size(size),
+            });
+        }
     }
 
     pub(crate) fn typed_row_mut<T: ImageDataType>(&mut self, row: usize) -> &mut [T] {
@@ -101,18 +166,20 @@ impl<'a, 'b> OutputChannelRef<'a, 'b> {
         col_pixel: usize,
         bytes_per_pixel: usize,
         src: &[&[f32]],
+        transposed: bool,
     ) {
         let num_pixels = src[0].len();
         debug_assert!(num_pixels > 0);
         debug_assert!(src.iter().all(|s| s.len() == num_pixels));
-        let buf = self.buf.as_mut().unwrap();
-        let transform = buf
+        let transform = self
+            .buf
+            .as_ref()
+            .unwrap()
             .transform()
             .expect("JxlDataFormat::Custom requires JxlOutputBuffer::with_transform");
         let x = self.r.origin.0 / bytes_per_pixel + col_pixel;
         let y = self.r.origin.1 + row;
-        let dst = &mut buf.row_mut(row)
-            [col_pixel * bytes_per_pixel..(col_pixel + num_pixels) * bytes_per_pixel];
+        let dst = self.span_mut(row, col_pixel, num_pixels, bytes_per_pixel, transposed);
         transform(x, y, src, dst);
     }
 }

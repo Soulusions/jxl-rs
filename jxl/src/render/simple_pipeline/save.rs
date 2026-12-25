@@ -45,6 +45,7 @@ impl SaveStage {
                         dx,
                         bytes_per_pixel as usize,
                         &px_slices[..output_channels],
+                        false,
                     );
                 }
             }

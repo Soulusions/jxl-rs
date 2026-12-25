@@ -19,9 +19,27 @@ use crate::image::ImageDataType;
 /// `dst` has length `num_pixels * bytes_per_pixel`.
 pub type JxlOutputTransform<'a> = dyn Fn(usize, usize, &[&[f32]], &mut [u8]) + Sync + 'a;
 
+/// Receives a horizontal run of packed pixels at display coordinates `(x, y)`.
+/// The bytes are valid only during the call. Calls can be concurrent and unordered.
+/// A progressive flush may revisit pixels, as can successive animation frames.
+pub type JxlPixelSink<'a> = dyn Fn(usize, usize, &[u8]) + Sync + 'a;
+
+/// Receives completed rectangles in display pixels, relative to the output viewport.
+pub type JxlRegionCallback<'a> = dyn Fn(Rect) + Sync + 'a;
+
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Buffer(RawImageBuffer),
+    Stream {
+        size: (usize, usize),
+        sink: &'a JxlPixelSink<'a>,
+    },
+}
+
 pub struct JxlOutputBuffer<'a> {
-    // Safety invariant: `self` has exclusive (write) access to the accessible bytes of `inner`.
-    inner: RawImageBuffer,
+    // Safety invariant: `self` has exclusive (write) access to the accessible bytes of a buffer target.
+    inner: Target<'a>,
+    region_callback: Option<&'a JxlRegionCallback<'a>>,
     transform: Option<&'a JxlOutputTransform<'a>>,
     _ph: PhantomData<&'a mut u8>,
 }
@@ -29,7 +47,8 @@ pub struct JxlOutputBuffer<'a> {
 impl Debug for JxlOutputBuffer<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JxlOutputBuffer")
-            .field("inner", &self.inner)
+            .field("byte_size", &self.byte_size())
+            .field("streaming", &self.sink().is_some())
             .field("has_transform", &self.transform.is_some())
             .finish()
     }
@@ -55,14 +74,15 @@ impl<'a> JxlOutputBuffer<'a> {
             // SAFETY: the safety conditions on RawImageBuffer::new_from_ptr are strictly weaker.
             // We are promised write access to the underlying data, so our own safety invariant is
             // respected.
-            inner: unsafe {
+            inner: Target::Buffer(unsafe {
                 RawImageBuffer::new_from_ptr(
                     buf.cast(),
                     num_rows,
                     bytes_per_row,
                     bytes_between_rows,
                 )
-            },
+            }),
+            region_callback: None,
             transform: None,
             _ph: PhantomData,
         }
@@ -72,7 +92,8 @@ impl<'a> JxlOutputBuffer<'a> {
         Self {
             // Safety note: since `raw` has exclusive access to the data, we are just transferring
             // this access.
-            inner: raw.data,
+            inner: Target::Buffer(raw.data),
+            region_callback: None,
             transform: None,
             _ph: PhantomData,
         }
@@ -102,6 +123,41 @@ impl<'a> JxlOutputBuffer<'a> {
         Self::new_with_stride(buf, num_rows, bytes_per_row, bytes_per_row)
     }
 
+    /// Streams packed pixels without allocating a destination image. Use the same
+    /// dimensions as [`Self::new`]. Each call delivers one or more pixels in the
+    /// requested pixel format. Transposed orientations deliver one pixel at a time.
+    /// The decoder still retains internal data required by the image and references.
+    pub fn streaming(num_rows: usize, bytes_per_row: usize, sink: &'a JxlPixelSink<'a>) -> Self {
+        Self {
+            inner: Target::Stream {
+                size: (bytes_per_row, num_rows),
+                sink,
+            },
+            transform: None,
+            region_callback: None,
+            _ph: PhantomData,
+        }
+    }
+
+    /// Reports completed output rectangles, including progressive updates.
+    /// Calls may run concurrently. Collect coordinates here and access a borrowed
+    /// destination only after processing has returned and the borrow has ended.
+    pub fn with_region_callback(mut self, callback: &'a JxlRegionCallback<'a>) -> Self {
+        self.region_callback = Some(callback);
+        self
+    }
+
+    pub(crate) fn region_callback(&self) -> Option<&'a JxlRegionCallback<'a>> {
+        self.region_callback
+    }
+
+    pub(crate) fn sink(&self) -> Option<&'a JxlPixelSink<'a>> {
+        match self.inner {
+            Target::Stream { sink, .. } => Some(sink),
+            Target::Buffer(_) => None,
+        }
+    }
+
     /// Attaches a pixel transform to this [`JxlOutputBuffer`] for use with
     /// [`crate::api::JxlDataFormat::Custom`].
     pub fn with_transform(mut self, transform: &'a JxlOutputTransform<'a>) -> Self {
@@ -126,12 +182,18 @@ impl<'a> JxlOutputBuffer<'a> {
     }
 
     pub(crate) fn row_mut(&mut self, row: usize) -> &mut [u8] {
+        let Target::Buffer(inner) = &mut self.inner else {
+            unreachable!("streaming writes use row scratch")
+        };
         // SAFETY: we have write access to the data due to safety invariant.
-        unsafe { self.inner.row_mut(row) }
+        unsafe { inner.row_mut(row) }
     }
 
     pub fn byte_size(&self) -> (usize, usize) {
-        self.inner.byte_size()
+        match self.inner {
+            Target::Buffer(inner) => inner.byte_size(),
+            Target::Stream { size, .. } => size,
+        }
     }
 
     /// # Safety
@@ -143,7 +205,17 @@ impl<'a> JxlOutputBuffer<'a> {
         // `rect` does not overlap with other regions with outstanding borrows, so we have
         // exclusive access to that region.
         Self {
-            inner: self.inner.rect(rect),
+            inner: match self.inner {
+                Target::Buffer(inner) => Target::Buffer(inner.rect(rect)),
+                Target::Stream { size, sink } => {
+                    rect.check_within(size);
+                    Target::Stream {
+                        size: rect.size,
+                        sink,
+                    }
+                }
+            },
+            region_callback: self.region_callback,
             transform: self.transform,
             _ph: PhantomData,
         }

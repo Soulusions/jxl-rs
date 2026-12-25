@@ -374,6 +374,11 @@ impl JxlDecoder {
     /// This function will return when reaching the next decoding stage (i.e. finished decoding
     /// file/frame header, finished decoding a frame, or finished the entire decode).
     ///
+    /// Use [`JxlOutputBuffer::streaming`] to receive packed pixel spans without
+    /// providing an image-sized destination. For partial updates to a regular
+    /// buffer, use [`JxlOutputBuffer::with_region_callback`]. Both callbacks
+    /// can also run during [`Self::flush_pixels`].
+    ///
     /// If called when decoding a frame with `None` for `buffers`, the frame will still be read,
     /// but pixel data will not be produced. Note that reference frames that may be needed by
     /// later frames are still decoded internally even if `buffers` is `None`.
