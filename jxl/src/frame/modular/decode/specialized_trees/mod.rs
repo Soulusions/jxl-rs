@@ -671,6 +671,12 @@ pub(super) fn run_on_specialized_tree<F: FnOnce(&mut dyn ModularChannelDecoder) 
         },
     ] = pruned_tree.as_slice()
     {
+        if tree.histograms.can_use_config_420_fast_path() {
+            return run(&mut SingleGradientOnly {
+                clustered_ctx: *id as usize,
+                reader: Reader420NoLz,
+            });
+        }
         return run(&mut SingleGradientOnly {
             clustered_ctx: *id as usize,
             reader: ReaderGeneric,

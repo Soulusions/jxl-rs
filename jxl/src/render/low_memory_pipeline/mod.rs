@@ -154,10 +154,42 @@ impl LowMemoryRenderPipeline {
     }
 }
 
+// Only fold the final adjacent pair. An intervening blend, alpha conversion,
+// reference save, or any consumer of the converted floats requires both stages.
+fn fuse_xyb_output(shared: &mut RenderPipelineShared<RowBuffer>) {
+    use crate::api::{JxlColorType, JxlDataFormat};
+    use crate::headers::Orientation;
+    use crate::render::save::SaveChannelType::{F32, I16};
+    use crate::render::stages::XybColorConvertStage;
+
+    if let [.., Stage::InPlace(convert), Stage::Save(save)] = shared.stages.as_mut_slice()
+        && save.color_type == JxlColorType::Rgba
+        && matches!(
+            save.orientation,
+            Orientation::Identity | Orientation::FlipVertical
+        )
+        && matches!(save.data_format, JxlDataFormat::U8 { bit_depth: 8 })
+        && save.channels.starts_with(&[0, 1, 2])
+        && matches!(
+            (save.channel_types.as_slice(), save.fill_opaque_alpha),
+            ([F32, F32, F32], true) | ([F32, F32, F32, I16 { .. }], false)
+        )
+        && let Some(params) = (convert.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<XybColorConvertStage>()
+            .and_then(|stage| stage.srgb_params())
+    {
+        save.xyb = Some(Box::new(params.clone()));
+        let index = shared.stages.len() - 2;
+        shared.stages.remove(index);
+        shared.channel_info.remove(index + 1);
+    }
+}
+
 impl RenderPipeline for LowMemoryRenderPipeline {
     type Buffer = RowBuffer;
 
-    fn new_from_shared(shared: RenderPipelineShared<Self::Buffer>) -> Result<Self> {
+    fn new_from_shared(mut shared: RenderPipelineShared<Self::Buffer>) -> Result<Self> {
+        fuse_xyb_output(&mut shared);
         let nc = shared.num_channels();
         let mut previous_output: Vec<_> = (0..nc).map(|x| (0usize, x)).collect();
         let mut stage_input_buffer_index = vec![];

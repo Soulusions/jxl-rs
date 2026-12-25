@@ -139,10 +139,13 @@ fn decode_channel_coeffs_ans_no_lz77<T: SignedSample, const LOG_NUM_BLOCKS: usiz
     assert!(permutation.len() >= num_coeffs);
     assert!(*nonzeros > 0 && *nonzeros <= 63usize << LOG_NUM_BLOCKS);
     let mut nz = *nonzeros;
-    let mut nz_ctx = histo_offset + COEFF_NUM_NONZERO_CONTEXT[((nz - 1) >> LOG_NUM_BLOCKS) + 1];
+    // The map is padded at HF global decode. Hoist the block's base out of
+    // the serial ANS dependency chain, including for the final context.
+    let clusters = histograms.context_window::<ZERO_DENSITY_CONTEXT_LIMIT>(histo_offset);
+    let mut nz_ctx = COEFF_NUM_NONZERO_CONTEXT[((nz - 1) >> LOG_NUM_BLOCKS) + 1];
     for k in num_blocks..num_coeffs {
         let ctx = nz_ctx + COEFF_FREQ_CONTEXT[k >> LOG_NUM_BLOCKS] + prev;
-        let cluster = histograms.map_context_to_cluster(ctx);
+        let cluster = clusters[ctx] as usize;
         let token = reader.read_token_ans_no_lz77(ans, br, cluster);
         if token == 0 {
             prev = 0;
@@ -156,7 +159,7 @@ fn decode_channel_coeffs_ans_no_lz77<T: SignedSample, const LOG_NUM_BLOCKS: usiz
             break;
         }
         prev = 1;
-        nz_ctx = histo_offset + COEFF_NUM_NONZERO_CONTEXT[((nz - 1) >> LOG_NUM_BLOCKS) + 1];
+        nz_ctx = COEFF_NUM_NONZERO_CONTEXT[((nz - 1) >> LOG_NUM_BLOCKS) + 1];
     }
     *nonzeros = nz;
 }

@@ -349,10 +349,7 @@ impl<'a> WeightedPredictorState<'a> {
                 )
             };
 
-        let err0 = err_n[0].wrapping_add(err_ne[0]).wrapping_add(err_nw[0]);
-        let err1 = err_n[1].wrapping_add(err_ne[1]).wrapping_add(err_nw[1]);
-        let err2 = err_n[2].wrapping_add(err_ne[2]).wrapping_add(err_nw[2]);
-        let err3 = err_n[3].wrapping_add(err_ne[3]).wrapping_add(err_nw[3]);
+        let [err0, err1, err2, err3] = jxl_simd::predictor::neighbor_errors(err_n, err_nw, err_ne);
 
         let shift0 = ilog2_shifted::<5>(err0 as u64 + 1);
         let shift1 = ilog2_shifted::<5>(err1 as u64 + 1);
@@ -437,23 +434,12 @@ impl<'a> WeightedPredictorState<'a> {
         let val = add_bits(correct_val);
         self.buffers[x + 1][cur_row].error = (self.pred - val) as i32;
 
-        // Compute errors for all predictors
-        let err0 =
-            (((self.prediction[0] - val).abs() + PREDICTION_ROUND) >> PRED_EXTRA_BITS) as u32;
-        let err1 =
-            (((self.prediction[1] - val).abs() + PREDICTION_ROUND) >> PRED_EXTRA_BITS) as u32;
-        let err2 =
-            (((self.prediction[2] - val).abs() + PREDICTION_ROUND) >> PRED_EXTRA_BITS) as u32;
-        let err3 =
-            (((self.prediction[3] - val).abs() + PREDICTION_ROUND) >> PRED_EXTRA_BITS) as u32;
-
-        self.buffers[x][cur_row].pred_errors = [err0, err1, err2, err3];
-
+        let errors = jxl_simd::predictor::errors(self.prediction, val);
+        self.buffers[x][cur_row].pred_errors = errors;
         let prev_errors = &mut self.buffers[x + 1][prev_row].pred_errors;
-        prev_errors[0] = prev_errors[0].wrapping_add(err0);
-        prev_errors[1] = prev_errors[1].wrapping_add(err1);
-        prev_errors[2] = prev_errors[2].wrapping_add(err2);
-        prev_errors[3] = prev_errors[3].wrapping_add(err3);
+        for (prev, error) in prev_errors.iter_mut().zip(errors) {
+            *prev = prev.wrapping_add(error);
+        }
     }
 }
 

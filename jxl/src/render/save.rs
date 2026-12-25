@@ -27,6 +27,7 @@ impl SaveChannelType {
 
 #[derive(Debug)]
 pub struct SaveStage {
+    pub(super) xyb: Option<Box<super::stages::XybParams>>,
     pub(super) channels: Vec<usize>,
     pub(super) channel_types: Vec<SaveChannelType>,
     pub(super) orientation: Orientation,
@@ -60,6 +61,7 @@ impl SaveStage {
         }
         let channel_types = vec![SaveChannelType::F32; channels.len()];
         Self {
+            xyb: None,
             channels,
             channel_types,
             orientation,

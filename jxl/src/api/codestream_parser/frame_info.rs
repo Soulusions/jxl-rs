@@ -62,6 +62,9 @@ pub struct FrameInfo {
 
     // Section information.
     sections: VecDeque<SectionBuffer>,
+    // Reuse small compressed HF allocations across batches and decoder resets.
+    // At most 32 x 64 KiB, independent of untrusted section lengths.
+    spare_sections: Vec<Vec<u8>>,
     section_size: u64,
     ready_section_data: usize,
     section_state: SectionState,
@@ -93,6 +96,7 @@ impl FrameInfo {
             toc_parser: None,
             frame: None,
             sections: VecDeque::new(),
+            spare_sections: Vec::new(),
             section_size: 0,
             ready_section_data: 0,
             section_state: SectionState::new(0, 0),
@@ -458,6 +462,12 @@ impl FrameInfo {
             for buf in self.sections.iter_mut() {
                 if buf.data.len() < buf.len && buf.data.len() < readable_section_data {
                     let target = buf.len.min(readable_section_data);
+                    if buf.data.capacity() == 0
+                        && buf.len <= 64 * 1024
+                        && let Some(data) = self.spare_sections.pop()
+                    {
+                        buf.data = data;
+                    }
                     if target == buf.len {
                         buf.data.try_reserve_exact(target - buf.data.len())?;
                     } else {
@@ -644,18 +654,27 @@ impl FrameInfo {
             return Ok(data_for_next_section);
         }
 
-        // A network read often completes only one group. Amortize runner
-        // dispatch and pipeline setup across two waves of work. Bound the
-        // delay by both group count and compressed bytes, even on large pools.
+        // Avoid dispatching a nearly empty last wave. When the average
+        // compressed group is small, allow up to four waves per dispatch.
+        // Never delay an explicit flush, EOF or a full MiB of ready data.
         let workers = if batch {
             parallel_runner.num_threads()
         } else {
             1
         };
+        let ready = self.candidate_hf_sections.len();
+        let lanes = workers.min(16);
+        let waves = if self.candidate_bytes < ready.saturating_mul(32 * 1024) {
+            4
+        } else {
+            2
+        };
+        let target = lanes * waves;
+        let tail = self.sections.len();
         self.deferred = workers > 1
             && data_for_next_section.is_some()
-            && !self.candidate_hf_sections.is_empty()
-            && self.candidate_hf_sections.len() < workers.min(16) * 2
+            && ready > 0
+            && (ready < target || (tail < lanes && ready < target + lanes))
             && self.candidate_bytes < 1024 * 1024;
         if !self.deferred {
             self.render_ready_groups(
@@ -727,7 +746,13 @@ impl FrameInfo {
 
         for g in processed_groups.into_iter() {
             for i in 0..self.section_state.completed_passes[g] {
-                self.hf_sections[g][i as usize] = None;
+                if let Some(mut section) = self.hf_sections[g][i as usize].take()
+                    && (1..=64 * 1024).contains(&section.data.capacity())
+                    && self.spare_sections.len() < 32
+                {
+                    section.data.clear();
+                    self.spare_sections.push(section.data);
+                }
             }
         }
 

@@ -155,7 +155,8 @@ impl OutputColorInfo {
 }
 
 /// Precomputed per-frame constants for `xyb_process`.
-struct XybParams {
+#[derive(Debug, Clone)]
+pub(crate) struct XybParams {
     mat: [f32; 9],
     bias_cbrt: [f32; 3],
     scaled_bias: [f32; 3],
@@ -174,6 +175,45 @@ impl XybParams {
     }
 }
 
+impl XybParams {
+    #[inline(always)]
+    pub(crate) fn linear_rgb<D: SimdDescriptor>(
+        &self,
+        d: D,
+        x: D::F32Vec,
+        y: D::F32Vec,
+        b: D::F32Vec,
+    ) -> [D::F32Vec; 3] {
+        let mat = self.mat.map(|x| D::F32Vec::splat(d, x));
+        let bias_cbrt = self.bias_cbrt.map(|x| D::F32Vec::splat(d, x));
+        let scaled_bias = self.scaled_bias.map(|x| D::F32Vec::splat(d, x));
+        let intensity_scale = D::F32Vec::splat(d, self.intensity_scale);
+
+        // Mix and apply bias
+        let l = y + x - bias_cbrt[0];
+        let m = y - x - bias_cbrt[1];
+        let s = b - bias_cbrt[2];
+
+        // Apply biased inverse gamma and scale (1.0 corresponds to `intensity_target` nits)
+        let l2 = l * l;
+        let m2 = m * m;
+        let s2 = s * s;
+        let scaled_l = l * intensity_scale;
+        let scaled_m = m * intensity_scale;
+        let scaled_s = s * intensity_scale;
+        let l = l2.mul_add(scaled_l, scaled_bias[0]);
+        let m = m2.mul_add(scaled_m, scaled_bias[1]);
+        let s = s2.mul_add(scaled_s, scaled_bias[2]);
+
+        // Apply opsin inverse matrix (linear LMS to linear RGB)
+        let r = mat[0].mul_add(l, mat[1].mul_add(m, mat[2] * s));
+        let g = mat[3].mul_add(l, mat[4].mul_add(m, mat[5] * s));
+        let b = mat[6].mul_add(l, mat[7].mul_add(m, mat[8] * s));
+
+        [r, g, b]
+    }
+}
+
 /// Convert XYB to RGB with appropriate primaries and transfer function.
 pub struct XybColorConvertStage {
     first_channel: usize,
@@ -182,6 +222,11 @@ pub struct XybColorConvertStage {
 }
 
 impl XybColorConvertStage {
+    pub(crate) fn srgb_params(&self) -> Option<&XybParams> {
+        (self.first_channel == 0 && matches!(self.tf, TransferFunction::Srgb))
+            .then_some(&self.params)
+    }
+
     pub fn new(first_channel: usize, output_color_info: OutputColorInfo) -> Self {
         Self {
             first_channel,
@@ -215,11 +260,6 @@ fn process_xyb<D: SimdDescriptor>(
     row_b: &mut [f32],
     apply_tf: impl Fn([D::F32Vec; 3]) -> [D::F32Vec; 3],
 ) {
-    let mat = params.mat.map(|x| D::F32Vec::splat(d, x));
-    let bias_cbrt = params.bias_cbrt.map(|x| D::F32Vec::splat(d, x));
-    let scaled_bias = params.scaled_bias.map(|x| D::F32Vec::splat(d, x));
-    let intensity_scale = D::F32Vec::splat(d, params.intensity_scale);
-
     let vlen = D::F32Vec::LEN;
     let iter = row_x
         .chunks_exact_mut(vlen)
@@ -232,28 +272,7 @@ fn process_xyb<D: SimdDescriptor>(
         let y = D::F32Vec::load(d, ym);
         let b = D::F32Vec::load(d, bm);
 
-        // Mix and apply bias
-        let l = y + x - bias_cbrt[0];
-        let m = y - x - bias_cbrt[1];
-        let s = b - bias_cbrt[2];
-
-        // Apply biased inverse gamma and scale (1.0 corresponds to `intensity_target` nits)
-        let l2 = l * l;
-        let m2 = m * m;
-        let s2 = s * s;
-        let scaled_l = l * intensity_scale;
-        let scaled_m = m * intensity_scale;
-        let scaled_s = s * intensity_scale;
-        let l = l2.mul_add(scaled_l, scaled_bias[0]);
-        let m = m2.mul_add(scaled_m, scaled_bias[1]);
-        let s = s2.mul_add(scaled_s, scaled_bias[2]);
-
-        // Apply opsin inverse matrix (linear LMS to linear RGB)
-        let r = mat[0].mul_add(l, mat[1].mul_add(m, mat[2] * s));
-        let g = mat[3].mul_add(l, mat[4].mul_add(m, mat[5] * s));
-        let b = mat[6].mul_add(l, mat[7].mul_add(m, mat[8] * s));
-
-        let [r, g, b] = apply_tf([r, g, b]);
+        let [r, g, b] = apply_tf(params.linear_rgb(d, x, y, b));
 
         r.store(xm);
         g.store(ym);

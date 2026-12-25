@@ -727,6 +727,11 @@ impl Histograms {
     }
 
     #[inline(always)]
+    pub fn context_window<const N: usize>(&self, offset: usize) -> &[u8; N] {
+        self.context_map[offset..].first_chunk().unwrap()
+    }
+
+    #[inline(always)]
     pub fn map_context_to_cluster(&self, context: usize) -> usize {
         self.context_map[context] as usize
     }

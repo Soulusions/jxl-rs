@@ -423,18 +423,21 @@ impl AnsCodes {
         let alias_cutoff = bucket.alias_cutoff as u32;
         let dist = bucket.dist as u32;
 
-        let map_to_alias = (pos >= alias_cutoff) as u32;
-        let offset = (bucket.alias_offset as u32) * map_to_alias;
-        let dist_xor = (bucket.alias_dist_xor as u32) * map_to_alias;
-
-        let dist = dist ^ dist_xor;
-        let symbol = (alias_symbol * map_to_alias) | (i as u32 * (1 - map_to_alias));
+        let alias = pos >= alias_cutoff;
+        let mask = 0u32.wrapping_sub(alias as u32);
+        let offset = bucket.alias_offset as u32 & mask;
+        let dist = dist ^ (bucket.alias_dist_xor as u32 & mask);
+        let symbol = if alias { alias_symbol } else { i as u32 };
         let offset = offset + pos;
 
         let next_state = (*state >> LOG_SUM_PROBS) * dist + offset;
         let select_appended = (next_state < (1 << 16)) as u32;
         let appended_state = (next_state << 16) | (br.peek(16) as u32);
-        *state = (appended_state * select_appended) | (next_state * (1 - select_appended));
+        *state = if select_appended != 0 {
+            appended_state
+        } else {
+            next_state
+        };
         br.consume_optimistic((16 * select_appended) as usize);
         symbol
     }

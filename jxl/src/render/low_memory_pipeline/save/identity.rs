@@ -15,6 +15,7 @@ use crate::image::ImageDataType;
 use crate::render::buffer_splitter::OutputChannelRef;
 use crate::render::low_memory_pipeline::row_buffers::RowBuffer;
 use crate::render::save::{SaveChannelType, SaveStage};
+use crate::render::stages::XybParams;
 use crate::util::DITHER_TABLE;
 
 #[inline(always)]
@@ -374,6 +375,51 @@ enum AlphaF16<'a> {
     I16(&'a [i16], f32),
 }
 
+// Convert each vector directly into a packed byte block. Keep the same
+// transfer function, absolute dither coordinates and rounding as separate saves.
+simd_function!(
+    store_xyb_rgba,
+    d: D,
+    fn store_xyb_rgba_impl(
+        params: &XybParams,
+        rows: [&[f32]; 3],
+        pos: (usize, usize),
+        alpha: AlphaU8<'_>,
+        out: &mut [u8],
+    ) {
+        let scale = D::F32Vec::splat(d, 255.);
+        let zero = D::F32Vec::splat(d, 0.);
+        let dr = [0, 1, 2].map(|c| &DITHER_TABLE[(pos.1 + c * 13) % 32]);
+        let width = D::F32Vec::LEN;
+        let len = D::U8Vec::LEN;
+        let pixels = out.len() / 4;
+        run_simd_chunks!(out, u8, U8Vec, 4, |n, out_chunk| {
+            let mut rgb = [[0u8; 64]; 3];
+            for i in (0..len.min(pixels - n)).step_by(width) {
+                let x = n + i;
+                let [a, b, c] = rows.map(|row| D::F32Vec::load(d, &row[x..]));
+                let linear = params.linear_rgb(d, a, b, c);
+                for ch in 0..3 {
+                    let v = crate::color::tf::linear_to_srgb_simd_vec(d, linear[ch]);
+                    let shift = (pos.0 + x + ch * 23) % 32;
+                    let noise = D::F32Vec::load(d, &dr[ch][shift..]);
+                    v.mul_add(scale, noise)
+                        .max(zero)
+                        .min(scale)
+                        .round_store_u8(&mut rgb[ch][i..i + width]);
+                }
+            }
+            let [r, g, b] = rgb.each_ref().map(|v| D::U8Vec::load(d, &v[..len]));
+            let a = match alpha {
+                AlphaU8::Opaque => D::U8Vec::splat(d, 255),
+                AlphaU8::I16(a, scale) => load_i16_as_u8(d, &a[n..], scale, 255),
+                AlphaU8::None => unreachable!(),
+            };
+            U8SimdVec::store_interleaved_4(r, g, b, a, out_chunk);
+        });
+    }
+);
+
 simd_function!(
     store_f32_to_u8_interleaved,
     d: D,
@@ -546,6 +592,16 @@ pub(super) fn store_fused(
                         }
                         _ => return false,
                     };
+                    if let Some(params) = &stage.xyb {
+                        store_xyb_rgba(
+                            params,
+                            [f32_row(0), f32_row(1), f32_row(2)],
+                            pos,
+                            alpha,
+                            output_slice,
+                        );
+                        return true;
+                    }
                     let chs = [stage.channels[0], stage.channels[1], stage.channels[2]];
                     store_f32_to_u8_interleaved(
                         f32_row(0),

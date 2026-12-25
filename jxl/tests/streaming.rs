@@ -241,3 +241,50 @@ fn transformed_spans_and_buffer_regions() {
         assert_eq!(reported.into_inner().unwrap(), w * h);
     }
 }
+
+#[test]
+fn fused_rgba_matches_separate_conversion_across_resets() {
+    // BGRA uses a different channel order and therefore the unfused pipeline.
+    let mut dec = JxlDecoder::new(Default::default());
+    for name in [
+        "3x3a_srgb_lossy",
+        "green_queen_vardct_e3",
+        "3x3_srgb_lossy",
+        "progressive_ac",
+    ] {
+        let data = std::fs::read(format!("resources/test/{name}.jxl")).unwrap();
+        let mut render = |order| {
+            dec.reset();
+            let mut input = data.as_slice();
+            assert_eq!(
+                dec.process(&mut input, None, None).unwrap(),
+                Event::BasicInfo
+            );
+            let info = dec.basic_info().unwrap();
+            let (w, h) = info.size;
+            let mut format = JxlPixelFormat::rgba8(info.extra_channels.len());
+            format.color_type = order;
+            dec.set_pixel_format(format).unwrap();
+            assert_eq!(
+                dec.process(&mut input, None, None).unwrap(),
+                Event::FrameHeader
+            );
+            let mut pixels = vec![0; w * h * 4];
+            let out = JxlOutputBuffer::new(&mut pixels, h, w * 4);
+            assert_eq!(
+                dec.process(&mut input, Some(&mut [out]), Some(&mut Workers))
+                    .unwrap(),
+                Event::FrameComplete {
+                    has_more_frames: false
+                }
+            );
+            pixels
+        };
+        let rgba = render(JxlColorType::Rgba);
+        let mut bgra = render(JxlColorType::Bgra);
+        for p in bgra.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        assert!(rgba == bgra, "mismatched RGBA for {name}");
+    }
+}
