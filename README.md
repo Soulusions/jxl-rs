@@ -57,6 +57,57 @@ target/release/jxl_cli input.jxl --speedtest --num-reps 10
 The `jxl` crate is also available on [crates.io](https://crates.io/crates/jxl)
 for use as a library.
 
+### Streaming output in this fork
+
+After `Event::BasicInfo`, select a pixel format. At `Event::FrameHeader`,
+create a streaming target using the output height and packed bytes per row.
+Pass it to each subsequent `process` or `flush_pixels` call for that frame.
+For example, with `JxlPixelFormat::rgba8` selected,
+
+```rust
+use jxl::api::JxlOutputBuffer;
+
+fn rgba_target<'a>(
+    width: usize,
+    height: usize,
+    write: &'a (dyn Fn(usize, usize, &[u8]) + Sync),
+) -> JxlOutputBuffer<'a> {
+    JxlOutputBuffer::streaming(height, width * 4, write)
+}
+```
+
+The callback receives `(x, y, bytes)` for a horizontal span in display
+coordinates relative to the cropped output. Each span contains whole pixels.
+Transposed orientations deliver one pixel at a time. Consume the bytes during
+the call or copy them before returning. Workers may call the sink concurrently
+and in any order. Progressive flushes can overwrite earlier results.
+Scratch storage scales with the packed row width of each active region.
+Decoder state, reference frames and blending can still require image-sized storage.
+
+For applications that keep a framebuffer, attach
+`with_region_callback(&report)` to a regular output buffer. The callback
+receives a `jxl::image::Rect` after a region is written. Collect the rectangles
+and read the pixels after the decoder returns and the mutable borrow ends.
+This also works on streaming targets.
+
+For throughput with a parallel runner and small input chunks, set
+`JxlDecoderOptions::parallel_group_batching = true` before creating the decoder.
+The default is eager decoding. Batching may delay the first pixels until
+more groups arrive. It releases pending work on explicit flush or frame
+completion, and stops waiting at two groups per worker (up to 32 groups)
+or 1 MiB of newly completed high-frequency sections. While work is deferred,
+`bytes_needed_for_status` can return `Unknown`.
+
+The [streaming example](jxl_cli/examples/streaming.rs) verifies span coverage
+and pixels against ordinary RGBA8 output on a directory of stills, then times
+files larger than 64 KiB. It uses four workers, one warm-up and five timed
+runs per mode. The timed sink consumes spans without storing them.
+
+```bash
+cargo run --release -p jxl_cli --example streaming -- path/to/stills
+cargo test --release -p jxl --test streaming
+```
+
 ### `image` crate integration
 
 Add the integration crate and register the JPEG XL decoder before using
